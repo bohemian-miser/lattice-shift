@@ -11,9 +11,10 @@ expected number covered is 9.07 > 9, so some shift must cover all 10.
 ## Using it
 
 - Tap empty space to add a dot, drag a dot to move it, tap a dot to remove it.
-- Drag empty space to slide the lattice (this moves **v**).
-- The lower panel is the **a**, **b** parallelogram. Each dot shades the values
-  of **v** that miss it; overlaps stack darker. Green = a **v** that covers every dot.
-- Drag in the lower panel to set **v** directly, or press "Jump to a safe shift".
+- Drag empty space to slide the circles (this moves **v**), or drag the tip of **v**.
+- Scroll or pinch to zoom. Right-drag, middle-drag or shift-drag to pan. **H** hides the controls.
+- The parallelogram spanned by the basis vectors is coloured in on the field. Each point
+  in it is a shift **v**: red where **v** misses a dot (darker where it misses several),
+  yellow where it covers every dot.
 
 Single self-contained `index.html`, no build step.
