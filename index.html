@@ -25,6 +25,7 @@ button:focus-visible { outline: 2px solid #ffff00; outline-offset: 2px; }
 .used #hint { opacity: 0; }
 @media (max-width: 560px) { #hint { bottom: auto; top: 76px; padding: 0 12px; } }
 </style>
+<script src="lattice.js"></script>
 </head>
 <body>
 <canvas id="c"></canvas>
@@ -40,42 +41,9 @@ button:focus-visible { outline: 2px solid #ffff00; outline-offset: 2px; }
 </div>
 <script>
 {
-// ---------- Lattice geometry ----------
-// Unit circles centred at v + i·a + j·b. a and b are 60° apart and have length 2,
-// so neighbouring circles touch (the hexagonal packing). Matches the video's layout:
-// a points 30° up from the x-axis, b points 30° down.
-// World coordinates are maths-style: y points up.
-const S3 = Math.sqrt(3);
-const A = [S3, 1], B = [S3, -1];
-
-// World point <-> lattice coordinates (u, w) where point = u·a + w·b.
-function toUV(x, y) { const s = x / S3; return [(s + y) / 2, (s - y) / 2]; }
-function fromUV(u, w) { return [S3 * (u + w), u - w]; }
-
-// Every shift is equivalent to exactly one point of the parallelogram 0 ≤ u, w < 1.
-function wrapCell(x, y) { const [u, w] = toUV(x, y); return fromUV(u - Math.floor(u), w - Math.floor(w)); }
-
-// Squared distance from (x, y) to the nearest lattice point. The cell is two
-// equilateral triangles, so the nearest lattice point is one of its 4 corners.
-function nearestD2(x, y) {
-  const [u, w] = toUV(x, y);
-  const i0 = Math.floor(u), j0 = Math.floor(w);
-  let best = Infinity;
-  for (let di = 0; di < 2; di++) for (let dj = 0; dj < 2; dj++) {
-    const [px, py] = fromUV(i0 + di, j0 + dj);
-    best = Math.min(best, (x - px) ** 2 + (y - py) ** 2);
-  }
-  return best;
-}
-
-// ---------- Colours (the video's palette) ----------
-const BG = '#000';
-const CIRCLE_FILL = 'rgb(11,27,30)';
-const CIRCLE_EDGE = '#58c4dd';
-const GRID = 'rgba(88,196,221,.10)';
-const YELLOW = '#ffff00';
-const RED = [252, 98, 85];           // #fc6255
-const GREEN = '#83c167';
+// Geometry and drawing are shared with film.html (lattice.js).
+const L = Lattice, { S3, toUV, fromUV, wrapCell, nearestD2 } = L;
+const RED = L.C.red;
 
 // ---------- State ----------
 let dots = [];               // world coords
@@ -83,7 +51,7 @@ let off = [0.9, -0.35];      // the shift v; kept inside the parallelogram
 let cam = null;              // { cx, cy, s }: world point at screen centre, pixels per unit
 let shade = null, shadeRes = 0, safeFrac = 1;
 
-const covered = p => nearestD2(p[0] - off[0], p[1] - off[1]) < 1;
+const covered = p => L.covers(off, p);
 
 // ---------- Canvas & camera ----------
 const cv = document.getElementById('c'), ctx = cv.getContext('2d');
@@ -145,129 +113,26 @@ function wantRes(fast) {
 }
 
 // ---------- Drawing ----------
-function arrow(x1, y1, x2, y2, col, width = 3, head = 13) {
-  const ang = Math.atan2(y2 - y1, x2 - x1);
-  ctx.strokeStyle = ctx.fillStyle = col; ctx.lineWidth = width; ctx.lineCap = 'round';
-  ctx.beginPath(); ctx.moveTo(x1, y1);
-  ctx.lineTo(x2 - Math.cos(ang) * head * .8, y2 - Math.sin(ang) * head * .8); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(x2, y2);
-  ctx.lineTo(x2 - head * Math.cos(ang - .42), y2 - head * Math.sin(ang - .42));
-  ctx.lineTo(x2 - head * Math.cos(ang + .42), y2 - head * Math.sin(ang + .42));
-  ctx.closePath(); ctx.fill();
-}
-
-function cellPath() {
-  const p = new Path2D();
-  [[0, 0], [1, 0], [1, 1], [0, 1]].forEach(([u, w], k) => {
-    const [x, y] = fromUV(u, w);
-    k ? p.lineTo(X(x), Y(y)) : p.moveTo(X(x), Y(y));
-  });
-  p.closePath(); return p;
-}
-
-// Lattice indices (i, j) whose circles may be on screen.
-function visibleCells() {
-  const corners = [[0, 0], [W, 0], [0, H], [W, H]].map(([sx, sy]) => {
-    const [x, y] = toWorld(sx, sy); return toUV(x - off[0], y - off[1]);
-  });
-  const us = corners.map(c => c[0]), ws = corners.map(c => c[1]);
-  const out = [];
-  for (let i = Math.floor(Math.min(...us)) - 1; i <= Math.ceil(Math.max(...us)) + 1; i++)
-    for (let j = Math.floor(Math.min(...ws)) - 1; j <= Math.ceil(Math.max(...ws)) + 1; j++) {
-      const [x, y] = fromUV(i, j); out.push([x + off[0], y + off[1]]);
-    }
-  return out;
-}
-
 function draw() {
   if (!W) return;
   ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
-  ctx.fillStyle = BG; ctx.fillRect(0, 0, W, H);
-  const s = cam.s, centres = visibleCells();
-
-  // Hexagons around each circle (the faint "Y" lines in the gaps) — drawn first,
-  // the circles then cover everything but the gaps.
-  ctx.strokeStyle = 'rgba(255,255,255,.32)'; ctx.lineWidth = 1;
-  ctx.beginPath();
-  const hr = 2 / S3; // circumradius of the hexagon around a unit circle
-  for (const [x, y] of centres) {
-    for (let k = 0; k <= 6; k++) {
-      const t = k * Math.PI / 3; // flat sides face the neighbours at ±30°, 90°...
-      const hx = X(x + hr * Math.cos(t)), hy = Y(y + hr * Math.sin(t));
-      k ? ctx.lineTo(hx, hy) : ctx.moveTo(hx, hy);
-    }
-  }
-  ctx.stroke();
-
-  // Circle fills.
-  ctx.fillStyle = CIRCLE_FILL; ctx.beginPath();
-  for (const [x, y] of centres) { ctx.moveTo(X(x) + s, Y(y)); ctx.arc(X(x), Y(y), s, 0, 2 * Math.PI); }
-  ctx.fill();
-
-  // Faint square grid over everything, spacing ¼ unit (thinned when zoomed out).
-  let g = .25; while (g * s < 14) g *= 2;
-  const [x0, y1] = toWorld(0, 0), [x1, y0] = toWorld(W, H);
-  ctx.strokeStyle = GRID; ctx.lineWidth = 1; ctx.beginPath();
-  for (let gx = Math.ceil(x0 / g) * g; gx <= x1; gx += g) { ctx.moveTo(X(gx), 0); ctx.lineTo(X(gx), H); }
-  for (let gy = Math.ceil(y0 / g) * g; gy <= y1; gy += g) { ctx.moveTo(0, Y(gy)); ctx.lineTo(W, Y(gy)); }
-  ctx.stroke();
-
-  // Circle outlines.
-  ctx.strokeStyle = CIRCLE_EDGE; ctx.lineWidth = 1.6; ctx.beginPath();
-  for (const [x, y] of centres) { ctx.moveTo(X(x) + s, Y(y)); ctx.arc(X(x), Y(y), s, 0, 2 * Math.PI); }
-  ctx.stroke();
-
-  // Axes with arrowheads at the screen edges.
-  ctx.strokeStyle = ctx.fillStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 1.5;
-  const ox = X(0), oy = Y(0);
-  ctx.beginPath(); ctx.moveTo(6, oy); ctx.lineTo(W - 6, oy); ctx.moveTo(ox, 6); ctx.lineTo(ox, H - 6); ctx.stroke();
-  for (const [ax, ay, dx, dy] of [[W - 4, oy, 1, 0], [4, oy, -1, 0], [ox, 4, 0, -1], [ox, H - 4, 0, 1]]) {
-    ctx.beginPath(); ctx.moveTo(ax, ay);
-    ctx.lineTo(ax - 10 * dx - 5 * dy, ay - 10 * dy - 5 * dx);
-    ctx.lineTo(ax - 10 * dx + 5 * dy, ay - 10 * dy + 5 * dx); ctx.closePath(); ctx.fill();
-  }
-
+  const V = L.view(ctx, W, H, cam);
+  L.drawLattice(V, off);
+  L.drawAxes(V);
   // The parallelogram, coloured in: red = shifts that miss a dot, yellow = shifts that catch all.
-  const path = cellPath();
+  const path = L.cellPath(V);
   if (shade) {
     ctx.save(); ctx.clip(path);
     ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(shade, X(0), Y(1), 2 * S3 * s, 2 * s);
+    ctx.drawImage(shade, X(0), Y(1), 2 * S3 * cam.s, 2 * cam.s);
     ctx.restore();
   }
   ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke(path);
-
-  // Basis vectors along the edges, and the 60° angle between them.
-  arrow(ox, oy, X(A[0]), Y(A[1]), '#fff', 2.5);
-  arrow(ox, oy, X(B[0]), Y(B[1]), '#fff', 2.5);
-  const ar = Math.min(.55 * s, 60);
-  ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.arc(ox, oy, ar, -Math.PI / 6, Math.PI / 6); ctx.stroke();
-  ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
-  ctx.font = `${Math.round(Math.max(14, Math.min(26, ar * .42)))}px "Computer Modern Serif", Georgia, serif`;
-  ctx.fillText('60°', ox + ar * .22, oy - 1);
-
-  // The shift vector v, ending in a small white dot.
-  const [tx, ty] = off;
-  arrow(ox, oy, X(tx), Y(ty), YELLOW, 3.5, 15);
-  const all = dots.length > 0 && dots.every(covered);
-  ctx.beginPath(); ctx.arc(X(tx), Y(ty), 4, 0, 2 * Math.PI); ctx.fillStyle = '#fff'; ctx.fill();
-  if (all) { ctx.beginPath(); ctx.arc(X(tx), Y(ty), 11, 0, 2 * Math.PI); ctx.strokeStyle = GREEN; ctx.lineWidth = 2.5; ctx.stroke(); }
-
-  // Dots: green when inside a circle, red when not.
-  let n = 0;
-  for (const p of dots) {
-    const ok = covered(p); if (ok) n++;
-    ctx.beginPath(); ctx.arc(X(p[0]), Y(p[1]), 6.5, 0, 2 * Math.PI);
-    ctx.fillStyle = ok ? GREEN : `rgb(${RED})`; ctx.fill();
-  }
-  document.getElementById('cov').textContent = `${n}/${dots.length}`;
-
-  // Vignette: fade to black towards the edges, as in the video.
-  const r0 = Math.max(W, H) * .3, r1 = Math.hypot(W, H) * .55;
-  const vg = ctx.createRadialGradient(W / 2, H / 2, r0, W / 2, H / 2, r1);
-  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,1)');
-  ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+  L.drawBasis(V);
+  L.drawShift(V, off, 1, dots.length > 0 && dots.every(covered));
+  L.drawDots(V, dots, off);
+  document.getElementById('cov').textContent = `${dots.filter(covered).length}/${dots.length}`;
+  L.vignette(V);
 }
 
 // Rebuilding the shading is the slow part: do it at most once per frame,

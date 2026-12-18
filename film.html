@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sliding circle lattice: the film</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/dreampulse/computer-modern-web-font@master/font/Serif/cmun-serif.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="lattice.js"></script>
+<style>
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden; }
+body { font-family: "Computer Modern Serif", KaTeX_Main, Georgia, serif; }
+canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+.tex { position: fixed; transform: translate(-50%, -50%); white-space: nowrap; opacity: 0; pointer-events: none; }
+.box { border: 2px solid #ffff00; padding: .25em .6em; background: rgba(0,0,0,.75); }
+/* Recording aids: never drawn in a render. */
+.aid { position: fixed; left: 0; right: 0; text-align: center; pointer-events: none; }
+#prompt { bottom: 3vh; font-size: 3.2vh; line-height: 1.35; padding: 0 8vw; color: #fff; text-shadow: 0 0 8px #000, 0 0 3px #000; }
+#prompt .n { color: #ffff00; margin-right: .5em; }
+#status { top: 2vh; font-size: 2.2vh; color: rgba(255,255,255,.7); }
+#status .rec { color: #fc6255; }
+#meter { position: fixed; top: 2vh; right: 2vw; width: 14vw; height: 1vh; border: 1px solid rgba(255,255,255,.4); }
+#meter i { display: block; height: 100%; width: 0; background: #83c167; }
+.render .aid, .render #meter { display: none; }
+</style>
+</head>
+<body>
+<canvas id="base"></canvas>
+<canvas id="gl"></canvas>
+<canvas id="top"></canvas>
+<div id="texs"></div>
+<div id="status" class="aid"></div>
+<div id="meter"><i></i></div>
+<div id="prompt" class="aid"></div>
+<script>
+{
+const L = Lattice, { S3, toUV, fromUV, wrapCell, covers } = L;
+
+// ---------- The script: one line per shot ----------
+const LINES = [
+  "3Blue1Brown put out a puzzle: can any ten dots in the plane be covered by non-overlapping unit circles? I think there's a nicer way to show that it's possible.",
+  "Take the densest packing of circles. Drop it on the dots and slide it around. Some shifts cover a dot, some don't.",
+  "The pattern repeats in these two directions, shown by these arrows. So every possible shift is a point in this parallelogram.",
+  "Slide off one side and you come back on the other.",
+  "Add a dot, and the shifts that miss it show up as an area on the parallelogram: everywhere the dot doesn't land in a circle.",
+  "So how big is that area? It's the gap between a circle and the hexagon around it.",
+  "Split the hexagon into six triangles. This is one, so this is two over root three. Each triangle is one over root three, and the hexagon is two root three. Take away π for the circle, and each dot misses about 9.3% of the parallelogram.",
+  "Ten dots' worth of area is 93%. That can't fill the parallelogram, so some shift always covers all ten. Done.",
+  "With eleven there's enough area, in principle. But these shapes pack terribly. The best arrangement I could find needed about twenty dots to come close, and even that leaves slivers.",
+  "I've put this tool online so you can play with it. Link's in the description.",
+];
+
+// ---------- Helpers ----------
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const ease = x => { x = clamp(x); return x * x * (3 - 2 * x); };
+const seg = (t, a, b) => ease((t - a) / (b - a));           // eased 0→1 over [a, b] seconds
+const mix = (a, b, k) => a + (b - a) * k;
+const mix2 = (p, q, k) => [mix(p[0], q[0], k), mix(p[1], q[1], k)];
+// Camera given as { cx, cy, h }: h = world units across the screen height.
+const mixCam = (p, q, k) => ({ cx: mix(p.cx, q.cx, k), cy: mix(p.cy, q.cy, k), h: Math.exp(mix(Math.log(p.h), Math.log(q.h), k)) });
+// Shortest way from shift p to shift q, allowing for the wrap.
+// Zoom from camera p into point q at height h1: q drifts steadily to the screen centre
+// while the scale changes, so it never leaves the screen on the way in.
+function zoomInto(p, q, h1, k) {
+  const h = Math.exp(mix(Math.log(p.h), Math.log(h1), k));
+  const off = [(q[0] - p.cx) / p.h * (1 - k), (q[1] - p.cy) / p.h * (1 - k)];   // q's offset, in screen heights
+  return { cx: q[0] - off[0] * h, cy: q[1] - off[1] * h, h };
+}
+function wrapNear(dx, dy) { const [u, w] = toUV(dx, dy); return fromUV(u - Math.round(u), w - Math.round(w)); }
+function glide(p, q, k) { const d = wrapNear(q[0] - p[0], q[1] - p[1]); return [p[0] + d[0] * k, p[1] + d[1] * k]; }
+
+// Seeded random numbers, so every take and every render shows the same dots.
+function rng(seed) { return () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 2 ** 32; }; }
+
+// Ten dots, spread over the area beside the parallelogram, not too close together.
+const D10 = (() => {
+  const r = rng(7), out = [];
+  while (out.length < 10) {
+    const p = [-0.4 + r() * 4.4, -1.35 + r() * 2.7];
+    if (Math.hypot(p[0], p[1]) < .5) continue;
+    if (out.every(q => Math.hypot(p[0] - q[0], p[1] - q[1]) > .75)) out.push(p);
+  }
+  return out;
+})();
+
+// The 20-dot arrangement from the search (lattice coordinates), each moved by a whole
+// lattice step to land near a spot in view. Moving a dot by a lattice step changes nothing.
+const TWENTY_UV = [[0.8333333333333334, 0.8958333333333334], [0.9208333333333333, 0.35], [0.7083333333333334, 0.6791666666666667], [0.49166666666666664, 0.9416666666666667], [0.1875, 0.11666666666666667], [0.07916666666666666, 0.7583333333333333], [0.3, 0.275], [0.6666666666666666, 0.475], [0.4666666666666667, 0.6791666666666667], [0.7458333333333333, 0.6], [0.5958333333333333, 0.275], [0.7333333333333333, 0.8833333333333333], [0.48333333333333334, 0.1875], [0.016666666666666666, 0.45416666666666666], [0.44166666666666665, 0.8375], [0.020833333333333332, 0.6666666666666666], [0.15833333333333333, 0.029166666666666667], [0.325, 0.7416666666666667], [0.3125, 0.5041666666666667], [0.8666666666666667, 0.11666666666666667]];
+const V20 = [1.5210040539733056, -0.027633900000000045];   // a shift inside the widest sliver left by those 20
+const D20 = (() => {
+  const r = rng(11);
+  return TWENTY_UV.map(([u, w]) => {
+    const target = [-0.3 + r() * 4.2, -1.3 + r() * 2.6];
+    const [tu, tw] = toUV(target[0], target[1]);
+    return fromUV(u + Math.round(tu - u), w + Math.round(tw - w));
+  });
+})();
+
+// Lowest margin over the dots: > 0 means shift v covers every dot; its size is how safely.
+const margin = (v, dots) => Math.min(...dots.map(p => 1 - Math.sqrt(L.nearestD2(p[0] - v[0], p[1] - v[1]))));
+// Search the parallelogram for the shift with the best (or, with sign −1, worst) margin, nearest to `near`.
+function searchCell(score) {
+  let best = null, bs = -Infinity;
+  for (let i = 0; i < 160; i++) for (let j = 0; j < 160; j++) {
+    const v = fromUV((i + .5) / 160, (j + .5) / 160), s = score(v);
+    if (s > bs) { bs = s; best = v; }
+  }
+  return best;
+}
+
+// ---------- Cameras and fixed states ----------
+const WIDE = { cx: S3, cy: 0, h: 7.4 };
+const ZOOM = { cx: S3, cy: 0, h: 3.4 };
+const ZOOM_LEFT = { cx: S3 + 1.25, cy: 0, h: 3.4 };          // leaves room for the area bar on the right
+const OFF1 = [0.35, 0.3];                                      // where the circles start
+const offS2 = t => [OFF1[0] + 0.9 * Math.sin(t * .55), OFF1[1] + 0.55 * Math.sin(t * .41)];
+const OFF2 = offS2(8);
+const VEL4 = [0.62, 0.3];                                      // shot 4: v drifts this fast, crossing two edges
+const OFF4 = [OFF2[0] + VEL4[0] * 6, OFF2[1] + VEL4[1] * 6];
+const K = 3, PK = D10[K];                                      // shot 5's single dot
+// A shift that misses dot K, close to where v is: v dips into the red and back out.
+const MISS5 = searchCell(v => (margin(v, [PK]) < -.05 ? 0 : -9) - Math.hypot(...wrapNear(v[0] - wrapCell(...OFF4)[0], v[1] - wrapCell(...OFF4)[1])));
+const dotPath5 = t => [PK[0] + .55 * (Math.cos(t) - 1), PK[1] + .55 * Math.sin(t)];   // a loop starting at PK
+const HEXC = (() => {                                          // the circle whose hexagon we take apart
+  const q = wrapCell(PK[0], PK[1]);
+  const opts = [];
+  for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) { const [x, y] = fromUV(i, j); opts.push([q[0] + x, q[1] + y]); }
+  return opts.reduce((a, b) => Math.hypot(a[0] - S3, a[1]) < Math.hypot(b[0] - S3, b[1]) ? a : b);
+})();
+const SAFE10 = searchCell(v => margin(v, D10));                // the safest shift for the ten dots
+
+// ---------- Shots ----------
+// Each shot maps its own time t (seconds) to a scene. A shot holds its last frame
+// after its animations finish. `len` is roughly how long its animations take.
+function base() {
+  return { cam: WIDE, lattice: 1, off: OFF1, dots: [], coloured: true, axes: 0, basis: 0, basisA: 1,
+           rhombus: 0, outline: 0, vA: 0, shade: [], shadeOut: 0, yellow: .22, ring: false, trail: null,
+           hex: null, bar: null, tex: {} };
+}
+const SHOTS = [
+  { len: 7, f(t, s) {                       // 1: dots, then the circles fade in
+    s.lattice = seg(t, 3, 5.5); s.coloured = t > 4.2;
+    s.dots = D10.map((p, i) => [p[0], p[1], seg(t, .3 + i * .22, .6 + i * .22)]);
+  } },
+  { len: 8, f(t, s) {                       // 2: slide the circles around
+    s.dots = D10; s.off = offS2(Math.min(t, 8));
+  } },
+  { len: 7, f(t, s) {                       // 3: zoom, basis arrows, parallelogram, v
+    s.dots = D10.map(p => [p[0], p[1], mix(1, .7, seg(t, 0, 2))]); s.off = OFF2;
+    s.cam = mixCam(WIDE, ZOOM, seg(t, 0, 2.5));
+    s.axes = seg(t, 1, 2); s.basis = seg(t, 2, 3.5); s.rhombus = seg(t, 3.5, 4.5); s.outline = s.rhombus;
+    s.vA = seg(t, 4.5, 5.3);
+  } },
+  { len: 7, f(t, s) {                       // 4: v runs off one edge and back on the opposite one
+    Object.assign(s, { cam: ZOOM, axes: 1, basis: 1, rhombus: 1, outline: 1, vA: 1 });
+    s.dots = D10.map(p => [p[0], p[1], .7]);
+    const tt = Math.min(t, 6);
+    s.off = [OFF2[0] + VEL4[0] * tt, OFF2[1] + VEL4[1] * tt];
+    s.trail = { from: OFF2, vel: VEL4, t: tt, keep: 3 };
+  } },
+  { len: 12, f(t, s) {                      // 5: one dot, its red patch; v dips into it; the dot loops
+    Object.assign(s, { cam: ZOOM, axes: 1, basis: 1, rhombus: 1, outline: 1, vA: 1 });
+    const v0 = wrapCell(...OFF4);
+    s.off = t < 4.5 ? glide(v0, MISS5, seg(t, 2.6, 3.6)) : glide(MISS5, v0, seg(t, 4.5, 5.5));
+    const p = t < 6.5 ? PK : dotPath5(2 * Math.PI * seg(t, 6.5, 11.5));
+    s.dots = D10.map((q, i) => i === K ? [p[0], p[1], 1] : [q[0], q[1], .7 * (1 - seg(t, 0, 1))]);
+    s.shade = [[p[0], p[1], seg(t, 1, 2.2)]];
+  } },
+  { len: 9, f(t, s) {                       // 6: line the circles up with the patch; it's the gaps
+    const v0 = wrapCell(...OFF4), q = wrapCell(...PK);
+    s.cam = mixCam(ZOOM, { cx: HEXC[0] + 0.21 * 4.4 * 16 / 9, cy: HEXC[1], h: 4.4 }, seg(t, 6.5, 8.8));
+    s.off = glide(v0, q, seg(t, 0, 2.2));
+    s.dots = [[PK[0], PK[1], 1 - seg(t, 4, 5)]];
+    s.axes = 1 - seg(t, 4, 5); s.basis = 1; s.basisA = 1 - seg(t, 4, 5); s.outline = 1 - seg(t, 4, 5);
+    s.rhombus = 1; s.yellow = .22 * (1 - seg(t, 4, 5)); s.vA = 1 - seg(t, 4, 5);
+    s.shade = [[PK[0], PK[1], 1]]; s.shadeOut = seg(t, 2.4, 3.8);
+    const solo = seg(t, 5, 6.5);                // everything but one hexagon fades away
+    s.lattice = 1 - solo; s.rhombus = 1 - solo;
+    s.hex = { c: HEXC, a: solo, red: .9 };
+  } },
+  { len: 15, f(t, s) {                      // 7: the hexagon's area
+    Object.assign(s, { cam: { cx: HEXC[0] + 0.21 * 4.4 * 16 / 9, cy: HEXC[1], h: 4.4 }, lattice: 0, off: wrapCell(...PK) });
+    s.hex = { c: HEXC, a: 1, red: .9 * (1 - seg(t, 1, 2)) + .9 * seg(t, 9.5, 10.5), spokes: seg(t, 0, 1.5),
+              tri: seg(t, 1.5, 2.5), one: seg(t, 2.5, 3.3), side: seg(t, 3.8, 4.8) };
+    s.tex = { tri: seg(t, 5.5, 6.5), hexa: seg(t, 7.5, 8.5), gap: seg(t, 10, 11), frac: seg(t, 12, 13) };
+  } },
+  { len: 13, f(t, s) {                      // 8: ten patches, the area bar, then a safe shift
+    const back = seg(t, 0, 1.6);
+    s.cam = mixCam({ cx: HEXC[0] + 0.21 * 4.4 * 16 / 9, cy: HEXC[1], h: 4.4 }, ZOOM_LEFT, back);
+    s.lattice = back; s.axes = back; s.basis = 1; s.basisA = back; s.rhombus = back; s.outline = back;
+    s.hex = { c: HEXC, a: 1 - seg(t, 0, .8), red: .9 };
+    const v0 = wrapCell(...PK);
+    s.off = glide(v0, SAFE10, seg(t, 9.8, 11.2)); s.vA = back;
+    const appear = i => seg(t, 1.6 + i * .7, 2.1 + i * .7);
+    s.dots = D10.map((p, i) => [p[0], p[1], appear(i)]);
+    s.shade = D10.map((p, i) => [p[0], p[1], appear(i)]);
+    s.bar = { a: seg(t, 1, 1.6), fill: D10.map((_, i) => appear(i)), sum: seg(t, 8.8, 9.6) };
+    s.ring = t > 11.2;
+  } },
+  { len: 15, f(t, s) {                      // 9: twenty dots nearly block everything; zoom into a sliver
+    s.cam = mixCam(ZOOM_LEFT, ZOOM, seg(t, 0, 1.5));
+    Object.assign(s, { axes: 1, basis: 1, rhombus: 1, outline: 1, vA: 1 });
+    const out = 1 - seg(t, 0, 1.2), appear = i => seg(t, 1.2 + i * .22, 1.5 + i * .22);
+    s.dots = [...D10.map(p => [p[0], p[1], out]), ...D20.map((p, i) => [p[0], p[1], appear(i)])];
+    s.shade = [...D10.map(p => [p[0], p[1], out]), ...D20.map((p, i) => [p[0], p[1], appear(i)])];
+    s.bar = { a: out, fill: D10.map(() => 1), sum: 1 };
+    s.off = glide(SAFE10, V20, seg(t, 6.5, 8));
+    const z = seg(t, 8.5, 13);
+    if (z > 0) s.cam = zoomInto(ZOOM, V20, .006, z);
+    s.ring = t > 8;
+  } },
+  { len: 6, f(t, s) {                       // 10: back out; the link
+    const out = seg(t, 0, 2.5);
+    s.cam = zoomInto(ZOOM, V20, .006, 1 - out);
+    Object.assign(s, { axes: 1, basis: 1, rhombus: 1, outline: 1, vA: 1, off: V20, ring: true });
+    s.dots = D20; s.shade = D20.map(p => [p[0], p[1], 1]);
+    s.tex = { url: seg(t, 2.5, 3.3) };
+  } },
+];
+
+// ---------- Formulas ----------
+const TEX = {
+  tri:  { at: [.66, .3],  src: String.raw`\text{triangle} = \tfrac12 \cdot \tfrac{2}{\sqrt3} \cdot 1 = \tfrac{1}{\sqrt3}` },
+  hexa: { at: [.66, .42], src: String.raw`\text{hexagon} = 6 \cdot \tfrac{1}{\sqrt3} = 2\sqrt3` },
+  gap:  { at: [.66, .56], src: String.raw`{\color{#fc6255}\text{gap}} = 2\sqrt3 - \pi \approx 0.322` },
+  frac: { at: [.66, .74], src: String.raw`\frac{2\sqrt3 - \pi}{2\sqrt3} \approx 9.3\%`, box: true },
+  sum:  { at: [.8, .1],   src: String.raw`10 \times 9.3\% = 93\%`, box: true },
+  url:  { at: [.5, .86],  src: String.raw`\text{bohemian-miser.github.io/lattice-shift}`, box: true },
+};
+const texEls = {};
+function buildTex() {
+  const holder = document.getElementById('texs');
+  for (const [k, d] of Object.entries(TEX)) {
+    const el = document.createElement('div'); el.className = 'tex' + (d.box ? ' box' : '');
+    katex.render(d.src, el, { throwOnError: false, displayMode: false });
+    holder.appendChild(el); texEls[k] = el;
+  }
+}
+
+// ---------- Drawing a scene ----------
+const cb = document.getElementById('base'), cg = document.getElementById('gl'), ct = document.getElementById('top');
+const bx = cb.getContext('2d'), tx = ct.getContext('2d');
+const gpu = L.shader(cg);
+let W = 0, H = 0, DPR = 1;
+function size() {
+  DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight;
+  for (const c of [cb, ct]) { c.width = W * DPR; c.height = H * DPR; }
+  document.getElementById('texs').style.fontSize = (H * .042) + 'px';
+}
+
+function render(s) {
+  const cam = { cx: s.cam.cx, cy: s.cam.cy, s: H / s.cam.h };
+  bx.setTransform(DPR, 0, 0, DPR, 0, 0); tx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const VB = L.view(bx, W, H, cam), VT = L.view(tx, W, H, cam);
+  L.drawLattice(VB, s.off, s.lattice);
+  if (s.axes > 0) L.drawAxes(VB, .75 * s.axes);
+
+  // Shading: inside the parallelogram (yellow, red patches) and, faded by shadeOut, outside it.
+  gpu.draw(W, H, DPR, cam, s.shade.map(p => p.slice(0, 2)), {
+    alpha: s.rhombus, yellow: s.yellow, weights: s.shade.map(p => p[2]), outside: s.shadeOut });
+
+  tx.clearRect(0, 0, W, H);
+  if (s.outline > 0) { tx.globalAlpha = s.outline; tx.strokeStyle = '#fff'; tx.lineWidth = 2; tx.stroke(L.cellPath(VT)); tx.globalAlpha = 1; }
+  if (s.trail) drawTrail(VT, s.trail);
+  L.drawBasis(VT, s.basis, s.basisA);
+  const vv = wrapCell(s.off[0], s.off[1]);
+  const visible = s.dots.filter(p => (p[2] ?? 1) > .5);
+  L.drawShift(VT, vv, s.vA, s.ring && visible.length > 0 && visible.every(p => covers(vv, p)));
+  if (s.hex) drawHex(VT, s.hex);
+  L.drawDots(VT, s.dots, vv, s.coloured && s.lattice > .5, Math.max(6, H * .0075));
+  if (s.bar) drawBar(VT, s.bar);
+  L.vignette(VT);
+
+  const shown = { ...s.tex };
+  if (s.bar) shown.sum = s.bar.sum * s.bar.a;
+  for (const [k, el] of Object.entries(texEls)) {
+    const a = shown[k] || 0; el.style.opacity = a;
+    if (a > 0) { el.style.left = TEX[k].at[0] * W + 'px'; el.style.top = TEX[k].at[1] * H + 'px'; }
+  }
+}
+
+// v's recent path, wrapped into the parallelogram: breaks where it leaves one side and comes back on the other.
+function drawTrail(V, tr) {
+  const { ctx } = V, n = 90, t0 = Math.max(0, tr.t - tr.keep);
+  let prev = null;
+  ctx.lineWidth = 3; ctx.lineCap = 'round';
+  for (let k = 0; k <= n; k++) {
+    const tt = t0 + (tr.t - t0) * k / n;
+    const p = wrapCell(tr.from[0] + tr.vel[0] * tt, tr.from[1] + tr.vel[1] * tt);
+    if (prev && Math.hypot(p[0] - prev[0], p[1] - prev[1]) < .3) {
+      ctx.strokeStyle = `rgba(255,255,0,${.6 * k / n})`;
+      ctx.beginPath(); ctx.moveTo(V.X(prev[0]), V.Y(prev[1])); ctx.lineTo(V.X(p[0]), V.Y(p[1])); ctx.stroke();
+    }
+    prev = p;
+  }
+}
+
+// One circle in its hexagon, with the gap in red, and the construction of its area.
+function drawHex(V, h) {
+  if (h.a <= 0) return;
+  const { ctx } = V, [x, y] = h.c, s = V.cam.s, hr = 2 / S3;
+  ctx.globalAlpha = h.a;
+  const hex = L.hexPath(V, x, y), circ = new Path2D();
+  circ.arc(V.X(x), V.Y(y), s, 0, 2 * Math.PI);
+  const gap = new Path2D(hex); gap.addPath(circ);
+  ctx.fillStyle = `rgba(252,98,85,${h.red})`; ctx.fill(gap, 'evenodd');
+  ctx.fillStyle = L.C.circleFill; ctx.fill(circ);
+  ctx.strokeStyle = L.C.circleEdge; ctx.lineWidth = 2; ctx.stroke(circ);
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke(hex);
+  const vert = k => [x + hr * Math.cos(k * Math.PI / 3), y + hr * Math.sin(k * Math.PI / 3)];
+  if (h.spokes > 0) {                                   // six spokes, drawn out from the centre
+    ctx.strokeStyle = 'rgba(255,255,255,.85)'; ctx.lineWidth = 1.5; ctx.beginPath();
+    for (let k = 0; k < 6; k++) { const [vx, vy] = vert(k); ctx.moveTo(V.X(x), V.Y(y)); ctx.lineTo(V.X(mix(x, vx, h.spokes)), V.Y(mix(y, vy, h.spokes))); }
+    ctx.stroke();
+  }
+  if (h.tri > 0) {                                      // the bottom triangle, in yellow
+    const [ax, ay] = vert(4), [bx2, by2] = vert(5);
+    ctx.globalAlpha = h.a * h.tri;
+    ctx.beginPath(); ctx.moveTo(V.X(x), V.Y(y)); ctx.lineTo(V.X(ax), V.Y(ay)); ctx.lineTo(V.X(bx2), V.Y(by2)); ctx.closePath();
+    ctx.fillStyle = 'rgba(255,255,0,.28)'; ctx.fill(); ctx.strokeStyle = '#ffff00'; ctx.lineWidth = 2.5; ctx.stroke();
+  }
+  const label = (txt, lx, ly, a, size = .045) => {
+    if (a <= 0) return;
+    ctx.globalAlpha = h.a * a; ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = `${Math.round(V.H * size)}px "Computer Modern Serif", KaTeX_Main, Georgia, serif`;
+    ctx.fillText(txt, lx, ly);
+  };
+  if (h.one > 0) {                                      // height of the triangle: 1
+    ctx.globalAlpha = h.a * h.one; ctx.strokeStyle = '#fff'; ctx.lineWidth = 2.5; ctx.setLineDash([6, 6]);
+    ctx.beginPath(); ctx.moveTo(V.X(x), V.Y(y)); ctx.lineTo(V.X(x), V.Y(y - 1)); ctx.stroke(); ctx.setLineDash([]);
+    label('1', V.X(x) + s * .12, V.Y(y - .5), h.one);
+  }
+  if (h.side > 0) {                                     // its side: 2/√3, drawn as a stacked fraction
+    const lx = V.X(x + .78), ly = V.Y(y - .62), f = Math.round(V.H * .036);
+    ctx.globalAlpha = h.a * h.side; ctx.fillStyle = '#fff'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.font = `${f}px "Computer Modern Serif", KaTeX_Main, Georgia, serif`;
+    ctx.fillText('2', lx, ly - f * .62); ctx.fillText('√3', lx, ly + f * .62);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(lx - f * .7, ly); ctx.lineTo(lx + f * .7, ly); ctx.stroke();
+    ctx.globalAlpha = h.a * h.side; ctx.strokeStyle = '#ffff00'; ctx.lineWidth = 4;
+    const [ax, ay] = vert(5), [bx2, by2] = vert(0);
+    ctx.beginPath(); ctx.moveTo(V.X(ax), V.Y(ay)); ctx.lineTo(V.X(bx2), V.Y(by2)); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+}
+
+// The area bar: the parallelogram's area as a column; each dot adds 9.3% of red.
+function drawBar(V, b) {
+  if (b.a <= 0) return;
+  const { ctx, W, H } = V, x = W * .8 - W * .025, w = W * .05, top = H * .2, hgt = H * .66;
+  const frac = 1 - Math.PI / (2 * S3);
+  ctx.globalAlpha = b.a;
+  ctx.fillStyle = 'rgba(255,255,0,.22)'; ctx.fillRect(x, top, w, hgt);
+  let y = top + hgt;
+  for (const f of b.fill) {
+    if (f <= 0) continue;
+    const dh = hgt * frac * f;
+    ctx.fillStyle = `rgba(252,98,85,${.85})`; ctx.fillRect(x, y - dh, w, dh);
+    ctx.strokeStyle = '#000'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(x, y - dh); ctx.lineTo(x + w, y - dh); ctx.stroke();
+    y -= dh;
+  }
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.strokeRect(x, top, w, hgt);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.font = `${Math.round(H * .032)}px "Computer Modern Serif", KaTeX_Main, Georgia, serif`;
+  ctx.fillText('100%', x + w + 10, top);
+  ctx.globalAlpha = 1;
+}
+
+// ---------- Timeline ----------
+// A take is a list of { t, shot } events: at time t (seconds) the film cut to that shot.
+// A render replays a take exactly, so the video matches what was on screen while recording.
+function sceneAt(take, T) {
+  let ev = take[0];
+  for (const e of take) if (e.t <= T) ev = e;
+  const s = base(), shot = SHOTS[ev.shot];
+  shot.f(Math.max(0, T - ev.t), s);
+  return { s, shot: ev.shot };
+}
+window.film = {
+  shots: SHOTS.length, lines: LINES,
+  // Draw the frame at time T of a take (used by the renderer).
+  frame(take, T) { const { s } = sceneAt(take, T); render(s); },
+  // Draw shot i at its own time t (handy for checking one shot).
+  shot(i, t) { const s = base(); SHOTS[i].f(t, s); render(s); },
+  // A take with every shot at its natural length plus a pause.
+  defaultTake(pad = 1.5) { let t = 0; return SHOTS.map((sh, i) => { const e = { t, shot: i }; t += sh.len + pad; return e; }); },
+  ready: false,
+};
+
+// ---------- Recording ----------
+// Space: start recording, then cut to the next line. Backspace: back one line. Esc: stop and save.
+const params = new URLSearchParams(location.search);
+const isRender = params.has('render');
+if (isRender) document.body.classList.add('render');
+const status = document.getElementById('status'), prompt = document.getElementById('prompt');
+let take = [], t0 = 0, cur = -1, recorder = null, chunks = [], stream = null, playing = false, analyser = null;
+
+function showLine(i) {
+  prompt.innerHTML = i >= 0 && i < LINES.length ? `<span class="n">${i + 1}/${LINES.length}</span>${LINES[i]}` : '';
+}
+function cut(i) {
+  cur = clamp(i, 0, SHOTS.length - 1);
+  take.push({ t: (performance.now() - t0) / 1000, shot: cur });
+  showLine(cur);
+}
+async function start() {
+  take = []; chunks = [];
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    recorder = new MediaRecorder(stream);
+    recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+    recorder.onstop = save;
+    const ac = new AudioContext(), src = ac.createMediaStreamSource(stream);
+    analyser = ac.createAnalyser(); analyser.fftSize = 1024; src.connect(analyser);
+    recorder.start();
+    status.innerHTML = '<span class="rec">● recording</span> · Space: next line · Backspace: back · Esc: stop and save';
+  } catch (err) {
+    recorder = null;
+    status.textContent = 'No microphone (' + err.name + '): timing only. Space: next line · Esc: stop and save';
+  }
+  t0 = performance.now(); playing = true; cut(0);
+}
+function stop() {
+  playing = false;
+  if (recorder && recorder.state !== 'inactive') { recorder.stop(); stream.getTracks().forEach(t => t.stop()); }
+  else save();
+}
+function download(name, blob) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click();
+}
+function save() {
+  const end = (performance.now() - t0) / 1000;
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+  download(`take-${stamp}.json`, new Blob([JSON.stringify({ take, end }, null, 1)], { type: 'application/json' }));
+  if (chunks.length) download(`take-${stamp}.webm`, new Blob(chunks, { type: chunks[0].type }));
+  status.textContent = `Saved take-${stamp}.json${chunks.length ? ' and .webm' : ''} to Downloads. Space: record another take`;
+  showLine(-1);
+}
+addEventListener('keydown', e => {
+  if (isRender) return;
+  if (e.code === 'Space') { e.preventDefault(); if (!playing) start(); else if (cur < SHOTS.length - 1) cut(cur + 1); else stop(); }
+  else if (e.code === 'Backspace' && playing) { e.preventDefault(); cut(cur - 1); }
+  else if (e.code === 'Escape' && playing) stop();
+  else if (e.code === 'KeyF') document.documentElement.requestFullscreen?.();
+});
+
+function loop() {
+  if (playing) {
+    film.frame(take, (performance.now() - t0) / 1000);
+    if (analyser) {
+      const buf = new Float32Array(analyser.fftSize); analyser.getFloatTimeDomainData(buf);
+      const rms = Math.sqrt(buf.reduce((a, x) => a + x * x, 0) / buf.length);
+      document.querySelector('#meter i').style.width = Math.min(100, rms * 400) + '%';
+    }
+  }
+  requestAnimationFrame(loop);
+}
+
+addEventListener('resize', () => { size(); if (!playing && !isRender) film.shot(0, 99); });
+Promise.all([document.fonts.ready, new Promise(r => katex ? r() : addEventListener('load', r))]).then(() => {
+  size(); buildTex();
+  if (!isRender) {
+    film.shot(0, 99);
+    status.textContent = 'Space: start recording (mic) · F: full screen';
+    prompt.innerHTML = '<span class="n">1/' + LINES.length + '</span>' + LINES[0];
+    requestAnimationFrame(loop);
+  }
+  film.ready = true;
+});
+}
+</script>
+</body>
+</html>

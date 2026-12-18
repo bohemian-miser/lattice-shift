@@ -18,3 +18,17 @@ expected number covered is 9.07 > 9, so some shift must cover all 10.
   yellow where it covers every dot.
 
 Single self-contained `index.html`, no build step.
+
+## The film
+
+`film.html` plays the reply video's shots, one per script line, and records your voice.
+Press Space to start (it asks for the microphone), Space for each next line, Backspace to
+go back one, Esc to stop. It saves `take-….json` (when each shot started) and `take-….webm`
+(your voice) to Downloads.
+
+`render.py` turns a take into a 1080p MP4 by replaying it frame by frame in headless Chromium:
+
+    pip install playwright
+    python render.py take-….json take-….webm -o film.mp4
+
+`lattice.js` holds the geometry and drawing shared by both pages.
