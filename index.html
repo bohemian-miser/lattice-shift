@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sliding circle lattice</title>
+<meta name="claude:search" content="An interactive explainer of the random-shift argument for covering points with non-overlapping unit circles. Tap to drop dots, drag to slide a hexagonal circle packing, and watch a fundamental parallelogram shade, for each dot, the shifts that miss it, with overlaps stacking darker. Unshaded spots are shifts that cover every dot. Similar to the 3Blue1Brown expectation puzzle.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;700&family=Inter:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#111418);--ink:light-dark(#111418,#eef1f4);--mute:light-dark(#5b6470,#9aa4b0);--line:light-dark(#dde2e8,#2a3038);--btn:light-dark(#eef1f4,#1d2229)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+main{max-width:900px;margin:0 auto;padding:12px 16px 24px}
+h1{font:700 28px/1.1 "Space Grotesk",sans-serif;margin:4px 0 6px}
+.hint{color:var(--mute);font-size:14px;margin:0 0 10px}
+canvas{display:block;width:100%;border-radius:14px;touch-action:none;background:light-dark(#f5f7fa,#171b21)}
+#main{height:48vh;min-height:280px}
+#cell{height:30vh;min-height:200px;margin-top:10px}
+.stats{display:flex;flex-wrap:wrap;gap:8px 18px;margin:10px 0;font-size:15px}
+.stats b{font:700 20px "Space Grotesk",sans-serif}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+button{font:600 15px Inter,sans-serif;min-height:44px;padding:0 16px;border-radius:10px;border:1px solid var(--line);background:var(--btn);color:var(--ink);cursor:pointer}
+button:focus-visible{outline:3px solid #ff6b4a;outline-offset:2px}
+.why{color:var(--mute);font-size:14px;margin-top:14px}
+</style>
+<main>
+  <h1>Slide the circles, cover the dots</h1>
+  <p class="hint">Tap to add a dot, drag a dot to move it, tap a dot to remove it. Drag to slide the lattice, which moves the shift vector <b style="color:#f2b705">v</b>. Below, in the parallelogram spanned by <b style="color:#e0447a">a</b> and <b style="color:#8a63ff">b</b>, each dot shades the values of v that miss it. Green = a v that covers everything.</p>
+  <canvas id="main"></canvas>
+  <div class="stats">
+    <span><b id="cov">0/0</b> covered now</span>
+    <span><b id="exp">0</b> expected at random</span>
+    <span><b id="safe">100%</b> of shifts cover all</span>
+  </div>
+  <div class="row">
+    <button id="rand">10 random dots</button>
+    <button id="find">Jump to a safe shift</button>
+    <button id="clear">Clear</button>
+  </div>
+  <canvas id="cell"></canvas>
+  <p class="why">A random shift covers any one dot with chance π/(2√3) ≈ 90.7% (circle area ÷ area of the a, b parallelogram). With 10 dots the expected number covered is 9.07 &gt; 9, so some shift must cover all 10: the shaded layers can't tile the whole parallelogram.</p>
+</main>
+<script>
+{
+// ---------- Geometry of the lattice ----------
+// Circles have radius 1. Basis vectors a=(2,0) and b=(1,√3) give the
+// tightest (hexagonal) packing: neighbouring circles just touch.
+// World coordinates are maths-style: y points UP on screen.
+const S3 = Math.sqrt(3);
+const DENSITY = Math.PI / (2 * S3); // circle area / parallelogram area ≈ 0.9069
+
+// Colours for the vectors (3b1b-ish: two basis vectors + a yellow shift vector).
+const COL_A = '#e0447a', COL_B = '#8a63ff', COL_V = '#f2b705';
+
+// World point <-> lattice coordinates (u,v), where point = u·a + v·b.
+// Why: makes "inside the parallelogram" just 0 ≤ u,v < 1.
+function toUV(x, y) { const v = y / S3; return [(x - v) / 2, v]; }
+function fromUV(u, v) { return [2 * u + v, S3 * v]; }
+
+// Wrap a point into the parallelogram spanned by a and b from the origin.
+// Why: shifting by a whole lattice vector changes nothing, so every shift
+// is equivalent to exactly one point of this cell.
+function wrapCell(x, y) { const [u, v] = toUV(x, y); return fromUV(u - Math.floor(u), v - Math.floor(v)); }
+
+// Same idea, but centred on 0 — used to find the shortest way between two shifts.
+function wrapNear(x, y) { const [u, v] = toUV(x, y); return fromUV(u - Math.round(u), v - Math.round(v)); }
+
+// Squared distance from (x,y) to the nearest lattice point.
+// Why 4 candidates suffice: each cell is two equilateral (acute) triangles,
+// and the nearest lattice point is always a corner of the cell you're in.
+function nearestD2(x, y) {
+  const [u, v] = toUV(x, y);
+  const i0 = Math.floor(u), j0 = Math.floor(v);
+  let best = Infinity;
+  for (let di = 0; di < 2; di++) for (let dj = 0; dj < 2; dj++) {
+    const [px, py] = fromUV(i0 + di, j0 + dj);
+    best = Math.min(best, (x - px) ** 2 + (y - py) ** 2);
+  }
+  return best;
+}
+
+// ---------- State ----------
+let dots = [];          // user dots, world coords
+let off = [0.9, 0.6];   // the shift vector: circle centres sit at off + i·a + j·b
+let shade = null;       // cached picture of the parallelogram shading
+let safePix = [];       // shifts (inside the cell) that cover every dot
+let safeFrac = 1;
+
+// Dot p is covered when p − shift is within 1 of some lattice point.
+const covered = p => nearestD2(p[0] - off[0], p[1] - off[1]) < 1;
+
+// ---------- Canvas helpers ----------
+const mc = document.getElementById('main'), cc = document.getElementById('cell');
+const mx = mc.getContext('2d'), cx = cc.getContext('2d');
+let MS = 30, PS = 60; // pixels per world unit (main view, cell view)
+
+function fit(c, ctx) {
+  // Match the bitmap to CSS size × device pixel ratio so lines stay crisp.
+  const r = c.getBoundingClientRect(), d = devicePixelRatio || 1;
+  c.width = r.width * d; c.height = r.height * d;
+  ctx.setTransform(d, 0, 0, d, 0, 0);
+  return [r.width, r.height];
+}
+const css = n => getComputedStyle(document.body).getPropertyValue(n).trim();
+const isDark = () => {
+  const t = document.documentElement.dataset.theme;
+  return t ? t === 'dark' : matchMedia('(prefers-color-scheme: dark)').matches;
+};
+
+// Draw an arrow from (x1,y1) to (x2,y2) in screen pixels, with an optional label.
+function arrow(ctx, x1, y1, x2, y2, col, label) {
+  const ang = Math.atan2(y2 - y1, x2 - x1), h = 11;
+  ctx.strokeStyle = ctx.fillStyle = col; ctx.lineWidth = 3; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(x1, y1);
+  ctx.lineTo(x2 - Math.cos(ang) * h * .8, y2 - Math.sin(ang) * h * .8); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(x2, y2);                 // arrowhead triangle
+  ctx.lineTo(x2 - h * Math.cos(ang - .45), y2 - h * Math.sin(ang - .45));
+  ctx.lineTo(x2 - h * Math.cos(ang + .45), y2 - h * Math.sin(ang + .45));
+  ctx.closePath(); ctx.fill();
+  if (label) {
+    // Put the label beside the arrow's midpoint, pushed off to one side.
+    const mxp = (x1 + x2) / 2 - Math.sin(ang) * 14, myp = (y1 + y2) / 2 + Math.cos(ang) * 14;
+    ctx.font = 'italic 700 17px Inter, sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(label, mxp, myp);
+  }
+}
+
+// Mark the origin: a small filled dot labelled 0.
+function origin(ctx, x, y) {
+  ctx.beginPath(); ctx.arc(x, y, 4.5, 0, 7); ctx.fillStyle = css('--ink'); ctx.fill();
+  ctx.font = '600 14px Inter, sans-serif'; ctx.textAlign = 'right'; ctx.textBaseline = 'top';
+  ctx.fillText('0', x - 6, y + 4);
+}
+
+// The parallelogram spanned by a and b from the origin, as a screen path.
+function cellPath(X, Y) {
+  const p = new Path2D();
+  [[0, 0], [1, 0], [1, 1], [0, 1]].forEach(([u, v], k) => {
+    const [x, y] = fromUV(u, v);
+    k ? p.lineTo(X(x), Y(y)) : p.moveTo(X(x), Y(y));
+  });
+  p.closePath(); return p;
+}
+
+// ---------- Main view: the plane, the circles, the dots ----------
+function drawMain() {
+  const [W, H] = fit(mc, mx);
+  MS = Math.min(W, H) / 11;                         // ~5 circles across the short side
+  // The origin sits a little left of / below centre so the cell fits on screen.
+  const OX = W / 2 - 1.5 * MS, OY = H / 2 + .87 * MS;
+  const X = x => OX + x * MS, Y = y => OY - y * MS; // y up
+  const dark = isDark();
+
+  // Faint coordinate axes through the origin.
+  mx.strokeStyle = css('--line'); mx.lineWidth = 1;
+  mx.beginPath(); mx.moveTo(0, OY); mx.lineTo(W, OY); mx.moveTo(OX, 0); mx.lineTo(OX, H); mx.stroke();
+
+  // Circles: one at off + i·a + j·b for every lattice step that's on screen.
+  // Visible world range, padded by 2 so circles at the edges are drawn too.
+  const xmin = -OX / MS - 2, xmax = (W - OX) / MS + 2;
+  const wy0 = -(H - OY) / MS - 2, wy1 = OY / MS + 2;
+  const j0 = Math.floor((wy0 - off[1]) / S3), j1 = Math.ceil((wy1 - off[1]) / S3);
+  const vw = wrapCell(off[0], off[1]);   // the shift vector, drawn inside the cell
+  for (let j = j0; j <= j1; j++) {
+    const i0 = Math.floor((xmin - off[0] - j) / 2), i1 = Math.ceil((xmax - off[0] - j) / 2);
+    for (let i = i0; i <= i1; i++) {
+      const cxw = off[0] + 2 * i + j, cyw = off[1] + S3 * j;
+      // Highlight the circle whose centre is the tip of the shift vector.
+      const tip = Math.abs(cxw - vw[0]) < 1e-6 && Math.abs(cyw - vw[1]) < 1e-6;
+      mx.beginPath(); mx.arc(X(cxw), Y(cyw), MS, 0, 7);
+      mx.fillStyle = tip ? 'rgba(242,183,5,.18)' : dark ? 'rgba(80,160,255,.13)' : 'rgba(40,110,230,.09)';
+      mx.fill();
+      mx.strokeStyle = tip ? COL_V : dark ? '#4a9bff' : '#2a6fe0'; mx.lineWidth = tip ? 2.5 : 1.5; mx.stroke();
+      // Small centre dot on every circle: these are the shifted lattice points.
+      mx.beginPath(); mx.arc(X(cxw), Y(cyw), 2, 0, 7); mx.fillStyle = mx.strokeStyle; mx.fill();
+    }
+  }
+
+  // The fundamental parallelogram at the origin, dashed.
+  mx.setLineDash([5, 5]); mx.strokeStyle = css('--mute'); mx.lineWidth = 1.2;
+  mx.stroke(cellPath(X, Y)); mx.setLineDash([]);
+
+  // Basis vectors a and b, and the shift vector from the origin to its circle.
+  arrow(mx, X(0), Y(0), X(2), Y(0), COL_A, 'a');
+  arrow(mx, X(0), Y(0), X(1), Y(S3), COL_B, 'b');
+  arrow(mx, X(0), Y(0), X(vw[0]), Y(vw[1]), COL_V, 'v');
+  origin(mx, X(0), Y(0));
+
+  // Dots: green if inside a circle, coral if not.
+  let n = 0;
+  for (const p of dots) {
+    const ok = covered(p); if (ok) n++;
+    mx.beginPath(); mx.arc(X(p[0]), Y(p[1]), 7, 0, 7);
+    mx.fillStyle = ok ? '#1fbf75' : '#ff5a3c'; mx.fill();
+    mx.lineWidth = 2; mx.strokeStyle = dark ? '#111418' : '#fff'; mx.stroke();
+  }
+  document.getElementById('cov').textContent = `${n}/${dots.length}`;
+  mainMap = { OX, OY };
+}
+let mainMap = { OX: 0, OY: 0 };
+
+// ---------- Cell view: shading inside the parallelogram ----------
+// Each pixel is a possible shift v. Dot p is MISSED by v when p − v is ≥1
+// from every lattice point, i.e. v is outside the circles centred on p's
+// copies. Each missed dot adds one translucent layer, so overlaps stack darker.
+function buildShade() {
+  const w = Math.ceil(3 * PS), h = Math.ceil(S3 * PS); // bounding box of the cell
+  const img = new ImageData(w, h);
+  safePix = []; let inside = 0;
+  for (let py = 0; py < h; py++) for (let px = 0; px < w; px++) {
+    const x = (px + .5) / PS, y = S3 - (py + .5) / PS;  // row 0 is the top (y = √3)
+    const [u, v] = toUV(x, y);
+    if (u < 0 || u >= 1 || v < 0 || v >= 1) continue;   // outside parallelogram
+    inside++;
+    let miss = 0;
+    for (const p of dots) if (nearestD2(p[0] - x, p[1] - y) >= 1) miss++;
+    const k = (py * w + px) * 4;
+    if (miss === 0) {
+      img.data.set([31, 191, 117, dots.length ? 150 : 40], k);  // safe shift
+      safePix.push([x, y]);
+    } else {
+      img.data.set([255, 90, 60, Math.round(255 * (1 - .7 ** miss))], k); // 30% per layer
+    }
+  }
+  safeFrac = inside ? safePix.length / inside : 1;
+  shade = document.createElement('canvas'); shade.width = w; shade.height = h;
+  shade.getContext('2d').putImageData(img, 0, 0);
+  document.getElementById('safe').textContent = `${Math.round(safeFrac * 1000) / 10}%`;
+  document.getElementById('exp').textContent = (dots.length * DENSITY).toFixed(2);
+}
+
+let cellMap = { W: 0, H: 0 };
+function drawCell() {
+  const [W, H] = fit(cc, cx);
+  const old = PS;
+  PS = Math.min((W - 40) / 3, (H - 40) / S3);       // fit the 3 × √3 parallelogram
+  if (!shade || Math.abs(old - PS) > .5) buildShade();
+  // Centre the cell (its middle is at world (1.5, √3/2)).
+  const X = x => W / 2 + (x - 1.5) * PS, Y = y => H / 2 - (y - S3 / 2) * PS;
+  cellMap = { W, H };
+
+  const path = cellPath(X, Y);
+  cx.save(); cx.clip(path);
+  cx.drawImage(shade, X(0), Y(S3));
+
+  // Each dot's circle (and its wrapped copies): the shifts that catch that dot.
+  for (const p of dots) {
+    const [qx, qy] = wrapCell(p[0], p[1]);
+    for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) {
+      const [ox, oy] = fromUV(i, j);
+      cx.beginPath(); cx.arc(X(qx + ox), Y(qy + oy), PS, 0, 7);
+      cx.strokeStyle = 'rgba(255,90,60,.55)'; cx.lineWidth = 1; cx.stroke();
+    }
+    cx.beginPath(); cx.arc(X(qx), Y(qy), 3, 0, 7); cx.fillStyle = css('--ink'); cx.fill();
+  }
+  cx.restore();
+  cx.strokeStyle = css('--mute'); cx.lineWidth = 1.2; cx.stroke(path);
+
+  // Basis vectors along the edges, then the shift vector v from the origin.
+  arrow(cx, X(0), Y(0), X(2), Y(0), COL_A, 'a');
+  arrow(cx, X(0), Y(0), X(1), Y(S3), COL_B, 'b');
+  const [tx, ty] = wrapCell(off[0], off[1]);
+  arrow(cx, X(0), Y(0), X(tx), Y(ty), COL_V, 'v');
+  origin(cx, X(0), Y(0));
+
+  // Ring at the tip of v: green when this shift covers every dot.
+  const ok = dots.every(covered);
+  cx.beginPath(); cx.arc(X(tx), Y(ty), 10, 0, 7);
+  cx.lineWidth = 3; cx.strokeStyle = ok ? '#1fbf75' : COL_V; cx.stroke();
+}
+
+function draw() { drawMain(); drawCell(); }
+const dotsChanged = () => { buildShade(); draw(); };
+
+// ---------- Input: main view ----------
+// Tap empty space = add a dot. Tap a dot = remove it.
+// Drag a dot = move that dot. Drag empty space = slide the lattice (changes v).
+
+// Screen position (relative to the canvas) -> world point.
+const toWorld = e => {
+  const r = mc.getBoundingClientRect();
+  return [(e.clientX - r.left - mainMap.OX) / MS, -(e.clientY - r.top - mainMap.OY) / MS];
+};
+// Index of the dot under the finger, or -1. 18px radius so it's easy to grab on a phone.
+const dotAt = w => dots.findIndex(p => Math.hypot(p[0] - w[0], p[1] - w[1]) * MS < 18);
+
+// Rebuilding the shading is the slow part, so while dragging a dot we do it
+// at most once per animation frame instead of on every pointer event.
+let pending = false;
+const dotsChangedSoon = () => {
+  if (pending) return;
+  pending = true;
+  requestAnimationFrame(() => { pending = false; dotsChanged(); });
+};
+
+let drag = null;
+mc.addEventListener('pointerdown', e => {
+  mc.setPointerCapture(e.pointerId);
+  const w = toWorld(e), hit = dotAt(w);
+  drag = { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, moved: false,
+           dot: hit,                                              // -1 = dragging the lattice
+           grab: hit >= 0 ? [dots[hit][0] - w[0], dots[hit][1] - w[1]] : null }; // keep finger offset
+});
+mc.addEventListener('pointermove', e => {
+  if (!drag) return;
+  if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) > 6) drag.moved = true;
+  if (drag.moved && drag.dot >= 0) {
+    // Move the grabbed dot with the finger (offset kept so it doesn't jump).
+    const w = toWorld(e);
+    dots[drag.dot] = [w[0] + drag.grab[0], w[1] + drag.grab[1]];
+    drawMain();            // instant feedback on the plane
+    dotsChangedSoon();     // shading catches up next frame
+  } else if (drag.moved) {
+    off[0] += (e.clientX - drag.x) / MS;
+    off[1] -= (e.clientY - drag.y) / MS;           // minus: screen y is down, world y is up
+    off = wrapCell(off[0], off[1]);                // keep v inside the cell
+    drag.x = e.clientX; drag.y = e.clientY; draw();
+  }
+});
+mc.addEventListener('pointerup', e => {
+  if (drag && !drag.moved) {
+    // A tap: remove the dot under it, or add a new dot there.
+    drag.dot >= 0 ? dots.splice(drag.dot, 1) : dots.push(toWorld(e));
+    dotsChanged();
+  } else if (drag && drag.dot >= 0) {
+    dotsChanged();         // final, exact shading once the dot is let go
+  }
+  drag = null;
+});
+
+// ---------- Input: cell view ----------
+// Dragging here sets the tip of v directly.
+let cdrag = false;
+const setFromCell = e => {
+  const r = cc.getBoundingClientRect();
+  const x = (e.clientX - r.left - cellMap.W / 2) / PS + 1.5;
+  const y = -(e.clientY - r.top - cellMap.H / 2) / PS + S3 / 2;
+  off = wrapCell(x, y); draw();
+};
+cc.addEventListener('pointerdown', e => { cc.setPointerCapture(e.pointerId); cdrag = true; setFromCell(e); });
+cc.addEventListener('pointermove', e => cdrag && setFromCell(e));
+cc.addEventListener('pointerup', () => cdrag = false);
+
+// ---------- Buttons ----------
+document.getElementById('rand').onclick = () => {
+  // 10 dots spread over the visible plane (kept a bit inside the edges).
+  const r = mc.getBoundingClientRect();
+  const x0 = -mainMap.OX / MS + .5, x1 = (r.width - mainMap.OX) / MS - .5;
+  const y0 = -(r.height - mainMap.OY) / MS + .5, y1 = mainMap.OY / MS - .5;
+  dots = Array.from({ length: 10 }, () => [x0 + Math.random() * (x1 - x0), y0 + Math.random() * (y1 - y0)]);
+  dotsChanged();
+};
+document.getElementById('clear').onclick = () => { dots = []; dotsChanged(); };
+document.getElementById('find').onclick = () => {
+  if (!safePix.length) return;
+  // Pick a random safe shift and glide v there (the short way round the wrap).
+  const [gx, gy] = safePix[Math.floor(Math.random() * safePix.length)];
+  const [dx, dy] = wrapNear(gx - off[0], gy - off[1]);
+  const s = [...off], t0 = performance.now();
+  const step = now => {
+    const k = Math.min(1, (now - t0) / 450), e = 1 - (1 - k) ** 3;
+    off = wrapCell(s[0] + dx * e, s[1] + dy * e); draw();
+    if (k < 1) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+};
+
+new ResizeObserver(draw).observe(document.querySelector('main'));
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw);
+new MutationObserver(draw).observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+buildShade(); draw();
+}
+</script>
+</body>
+</html>
